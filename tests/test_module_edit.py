@@ -101,7 +101,7 @@ def test_editor_writes_only_changed_devices_in_one_bulk_call(tmp_path) -> None:
 
     assert nb.bulk_calls == [(
         "snmp_exporter_module", {1: ["if_full", "if_updown_state"]},
-        "SNMPModulator module edit: +if_updown_state",
+        "module edit: +if_updown_state",
     )]
     assert [r.changed for r in results] == [True, False]
     assert cb.updates == ["changed", "unchanged"]

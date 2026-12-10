@@ -593,7 +593,7 @@ POST /modules/add?module=if_updown_state&profile=fast&manufacturer=fortinet&name
   before anything is queued (400 on a typo).
 - Pinned devices are skipped. `touch_field` is **not** set — it means "last
   probed", and this isn't a probe. Changes carry the changelog message
-  `SNMPModulator module edit: +if_updown_state -…`. `MODULATOR_DRY_RUN` is honored.
+  `module edit: +if_updown_state -…`. `MODULATOR_DRY_RUN` is honored.
 
 Always async — returns 202 with a `job` id and its `result_url`; poll
 `GET /modules/result?job=<id>` (202 while running, 200 once `done`/`failed`).

@@ -5,6 +5,11 @@
 # Omit or set empty ("") to disable.
 touch_field: snmp_modulator_last_updated
 
+# Devices carrying this NetBox tag slug were set by a human: batch runs and
+# bulk module edits skip them untouched. Explicit single-host probes ignore it.
+# Omit or set empty ("") to disable.
+pin_tag: pin-snmp
+
 modules:
   field:            snmp_exporter_module
   policy:           drop      # use | try | drop

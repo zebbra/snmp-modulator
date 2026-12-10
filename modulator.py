@@ -263,22 +263,6 @@ class ModulationResult:
 
 # ── NetBox client ─────────────────────────────────────────────────────────────
 
-class _ChangelogSession(requests.Session):
-    """requests.Session that injects changelog_message into every write body."""
-
-    def __init__(self, changelog_message: str):
-        super().__init__()
-        self._changelog_message = changelog_message
-        self.headers.update({"User-Agent": APP_NAME})
-
-    def request(self, method, url, **kwargs):
-        if method.upper() in ("POST", "PATCH", "PUT") and self._changelog_message:
-            json_data = kwargs.get("json")
-            if isinstance(json_data, dict):
-                kwargs["json"] = {**json_data, "changelog_message": self._changelog_message}
-        return super().request(method, url, **kwargs)
-
-
 class NetboxClient:
     def __init__(
         self,
@@ -294,7 +278,8 @@ class NetboxClient:
         fast_interval_field: Optional[str] = None,
         fast_timeout_field: Optional[str] = None,
     ):
-        session = _ChangelogSession(APP_NAME)
+        session = requests.Session()
+        session.headers.update({"User-Agent": APP_NAME})
         if not verify_tls:
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
             session.verify = False
@@ -2076,7 +2061,7 @@ class ModuleEditor:
         if callbacks is None:
             callbacks = Callbacks()
         add, remove = list(dict.fromkeys(add)), set(remove)
-        changelog = f"{APP_NAME} module edit: " + " ".join([f"+{m}" for m in add] + [f"-{m}" for m in sorted(remove)])
+        changelog = "module edit: " + " ".join([f"+{m}" for m in add] + [f"-{m}" for m in sorted(remove)])
 
         results, updates = [], {}
         for device in devices:
