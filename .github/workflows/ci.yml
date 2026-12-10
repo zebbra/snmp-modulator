@@ -49,6 +49,7 @@ jobs:
         # pin is bumped and re-verified.
         run: >
           pip-audit -r requirements.txt
+          --cache-dir ${{ runner.temp }}/pip-audit-cache
           --ignore-vuln PYSEC-2026-161
           --ignore-vuln PYSEC-2026-248
           --ignore-vuln PYSEC-2026-249
