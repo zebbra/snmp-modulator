@@ -25,6 +25,7 @@ import click
 
 from modulator import (
     AUTH_POLICIES,
+    KINDS,
     MODULE_POLICIES,
     MappingEngine,
     Modulator,
@@ -43,7 +44,8 @@ from modulator import (
               default=None,
               envvar="NB_FILTER",
               help="URL-encoded NetBox filter, e.g. 'role=switch&site=dc1'. "
-                   "Passed directly to dcim.devices.filter().")
+                   "Passed directly to dcim.devices.filter(); with kind=vm in it "
+                   "(e.g. 'kind=vm&cluster=prod') to virtualization.virtual_machines.filter().")
 @click.option("--mapping",
               default="mapping.yaml",
               show_default=True,
@@ -181,8 +183,12 @@ def main(host, netbox_filter, mapping, module_policy, auth_policy, module_field,
             k: v[0] if len(v) == 1 else v
             for k, v in urllib.parse.parse_qs(qs, keep_blank_values=False).items()
         }
-        log.info("NetBox filter: %s", filter_kwargs)
-        devices = nb.get_devices(**filter_kwargs)
+        kind = filter_kwargs.pop("kind", "device")
+        if kind not in KINDS:
+            log.error("kind must be one of %s, got %r", KINDS, kind)
+            sys.exit(1)
+        log.info("NetBox %s filter: %s", kind, filter_kwargs)
+        devices = nb.get_devices(kind=kind, **filter_kwargs)
         if not devices:
             log.warning("No eligible devices found for filter: %s", filter_kwargs)
             sys.exit(0)

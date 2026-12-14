@@ -77,7 +77,7 @@ def test_refresh_device_counts_sets_gauges_per_profile_and_module(monkeypatch) -
         return 3
 
     fake_nb = SimpleNamespace(
-        nb=SimpleNamespace(dcim=SimpleNamespace(devices=SimpleNamespace(count=fake_count))),
+        endpoint=lambda kind: SimpleNamespace(count=fake_count if kind == "device" else lambda **kw: 0),
         _valid_modules=frozenset({"if_mib"}),
     )
     fake_snmp = SimpleNamespace(auths=["public_v2"], modules=["if_mib"])
@@ -94,7 +94,7 @@ def test_refresh_device_counts_sets_gauges_per_profile_and_module(monkeypatch) -
 
 def test_refresh_device_counts_populates_module_mismatch(monkeypatch) -> None:
     fake_nb = SimpleNamespace(
-        nb=SimpleNamespace(dcim=SimpleNamespace(devices=SimpleNamespace(count=lambda **kw: 0))),
+        endpoint=lambda kind: SimpleNamespace(count=lambda **kw: 0),
         _valid_modules=frozenset({"if_mib", "stale_module"}),
     )
     fake_snmp = SimpleNamespace(auths=[], modules=["if_mib", "new_module"])
@@ -611,7 +611,9 @@ def _patch_match_clients(monkeypatch, tmp_path, device):
     mapping = tmp_path / "mapping.yaml"
     mapping.write_text(_RULES_MAPPING)
     engine = server.MappingEngine(str(mapping))
-    nb = SimpleNamespace(get_device_by_id=lambda device_id: device if device and device.id == device_id else None)
+    nb = SimpleNamespace(get_device_by_id=lambda device_id, kind="device": (
+        device if device and device.id == device_id and kind == device.kind else None
+    ))
     snmp = SimpleNamespace(modules=["cisco_generic", "if_full", "system"], auths=[])
     monkeypatch.setattr(server, "_make_clients", lambda: (nb, snmp, engine, engine.module_policy))
 
@@ -722,7 +724,7 @@ class FakeEditNetboxClient:
         self._valid_modules_fast = None
         self.bulk_calls: list = []
 
-    def bulk_set_modules(self, field_name, updates, changelog_message, chunk_size=100):
+    def bulk_set_modules(self, field_name, updates, changelog_message, chunk_size=100, kind="device"):
         self.bulk_calls.append((field_name, dict(updates), changelog_message))
         return {}
 
@@ -780,7 +782,7 @@ def test_modules_add_runs_job_and_result_is_pollable(edit_env) -> None:
     done = asyncio.run(server.modules_result(job=job))
     assert done["status"] == "done"
     assert done["summary"]["changed"] == 2
-    assert edit_env.fetched == [{"cf_snmp_exporter_module": "if_full"}]
+    assert edit_env.fetched == [{"kind": "device", "cf_snmp_exporter_module": "if_full"}]
     assert edit_env.nb.bulk_calls[0][1] == {1: ["if_full", "if_updown_state"], 2: ["if_status", "if_updown_state"]}
 
 
@@ -847,6 +849,7 @@ class FakeRunModulator:
         self.dry_run = dry_run
         self.probed: list = []
         self.committed: list = []
+        self.committed_kinds: list = []
         FakeRunModulator.instances.append(self)
 
     def run(self, devices, callbacks=None, **kwargs):
@@ -855,21 +858,23 @@ class FakeRunModulator:
         self.probed.append(device.id)
         if device.id == 3:
             return [ModulationResult(device.id, device.name, ["if_status"], ["if_status"], False, [],
-                                     auth_profile="v2", unreachable=True)]
+                                     auth_profile="v2", unreachable=True, kind=device.kind)]
         return [ModulationResult(
             device.id, device.name, sorted(device.current_modules), ["if_full"], True,
-            [ModuleTestResult("if_full", True, 10, 0.5)], auth_profile="v3", auth_changed=True,
+            [ModuleTestResult("if_full", True, 10, 0.5)], auth_profile="v3", auth_changed=True, kind=device.kind,
         )]
 
     def commit(self, result, log=None):
         self.committed.append(result.device_id)
+        self.committed_kinds.append(result.kind)
 
 
-def _run_device(id, modules, tags=()):
+def _run_device(id, modules, tags=(), kind="device"):
     from modulator import DeviceInfo
     return DeviceInfo(
-        id=id, name=f"sw{id}", primary_ip=f"10.0.0.{id}", snmp_auth_profile="v2",
+        id=id, name=f"{'vm' if kind == 'vm' else 'sw'}{id}", primary_ip=f"10.0.0.{id}", snmp_auth_profile="v2",
         current_modules=list(modules), nb_device=SimpleNamespace(tags=[SimpleNamespace(slug=t) for t in tags]),
+        kind=kind,
     )
 
 
@@ -879,12 +884,12 @@ def run_env(tmp_path, monkeypatch):
     nb = SimpleNamespace(devices=[
         _run_device(1, ["if_status"]), _run_device(2, ["if_status"], tags=["pin-snmp"]),
         _run_device(3, ["if_status"]), _run_device(4, ["if_status"]),
-    ])
+    ], vms=[_run_device(1, ["system"], kind="vm"), _run_device(5, ["system"], tags=["pin-snmp"], kind="vm")])
 
-    def get_devices(**kw):
+    def get_devices(kind="device", **kw):
         ids = kw.get("id")
         ids = None if ids is None else {int(i) for i in (ids if isinstance(ids, list) else [ids])}
-        return [d for d in nb.devices if ids is None or d.id in ids]
+        return [d for d in (nb.vms if kind == "vm" else nb.devices) if ids is None or d.id in ids]
 
     nb.get_devices = get_devices
     monkeypatch.setattr(server, "_make_clients", lambda: (nb, SimpleNamespace(), engine, "drop"))
@@ -1006,3 +1011,91 @@ def test_docs_served_without_cdn_when_assets_present(tmp_path, monkeypatch) -> N
                                                    "swagger_css_url": "/static/swagger/swagger-ui.css"})
     html = asyncio.run(server.swagger_ui()).body.decode()
     assert "/static/swagger/swagger-ui-bundle.js" in html and "cdn.jsdelivr" not in html
+
+
+# ── virtual machines (kind=vm) ─────────────────────────────────────────────────
+
+def test_probe_run_kind_vm_selects_vms_and_honors_pins(run_env) -> None:
+    resp = _post_run("kind=vm&id=1&id=5")
+    assert resp["status"] == "running" and resp["kind"] == "vm"
+    assert resp["netbox_filter"] == {"id": ["1", "5"]}
+    assert {k: resp[k] for k in ("selected", "queued", "pinned")} == {"selected": 2, "queued": 1, "pinned": 1}
+    run, devices = run_env.started[-1]
+    assert set(devices) == {"vm:1", "vm:5"}
+    assert [(d["device_id"], d["kind"], d["device_name"]) for d in run["devices"]] == \
+        [(1, "vm", "vm1"), (5, "vm", "vm5")]
+
+
+def test_probe_run_rejects_unknown_kind(run_env) -> None:
+    with pytest.raises(server.HTTPException) as exc_info:
+        _post_run("kind=cluster&id=1")
+    assert exc_info.value.status_code == 400
+
+
+def test_probe_run_cache_keeps_device_and_vm_with_same_id_apart(run_env) -> None:
+    # Dry run of device 1, then an apply of VM 1: the device's cached result
+    # must not be committed for the VM.
+    _post_run("id=1")
+    _work(run_env)
+    _post_run("kind=vm&id=1", dry_run=False)
+    _work(run_env)
+    apply = FakeRunModulator.instances[-1]
+    assert apply.committed == [] and apply.probed == [1]
+    # The device's own cache entry is still there for the device apply.
+    _post_run("id=1", dry_run=False)
+    _work(run_env)
+    apply = FakeRunModulator.instances[-1]
+    assert apply.committed == [1] and apply.committed_kinds == ["device"]
+
+
+def test_probe_run_vm_dry_run_then_apply_commits_vm_from_cache(run_env) -> None:
+    _post_run("kind=vm&id=1")
+    _work(run_env)
+    _post_run("kind=vm&id=1", dry_run=False)
+    _work(run_env)
+    apply = FakeRunModulator.instances[-1]
+    assert apply.committed == [1] and apply.committed_kinds == ["vm"] and apply.probed == []
+
+
+def test_rules_match_vm_id(tmp_path, monkeypatch) -> None:
+    from modulator import DeviceInfo
+
+    vm = DeviceInfo(id=5, name="vm5", primary_ip="10.0.0.5", snmp_auth_profile="", current_modules=[],
+                    nb_device=SimpleNamespace(tags=[]), kind="vm")
+    _patch_match_clients(monkeypatch, tmp_path, vm)
+
+    result = asyncio.run(server.rules_match(vm_id=5))
+    assert result["device"] == {"id": 5, "name": "vm5", "primary_ip": "10.0.0.5", "kind": "vm"}
+    assert result["matched_rules"] == []   # the Cisco rule keys on device_type, which a VM lacks
+
+    with pytest.raises(server.HTTPException) as exc_info:
+        asyncio.run(server.rules_match(device_id=5))
+    assert exc_info.value.status_code == 404
+
+
+def test_rules_match_needs_exactly_one_id(tmp_path, monkeypatch) -> None:
+    _patch_match_clients(monkeypatch, tmp_path, None)
+    for kwargs in ({}, {"device_id": 1, "vm_id": 1}):
+        with pytest.raises(server.HTTPException) as exc_info:
+            asyncio.run(server.rules_match(**kwargs))
+        assert exc_info.value.status_code == 400
+
+
+def test_modules_add_kind_vm_fetches_vms(edit_env) -> None:
+    state, bg = _start(server.modules_add, "module=if_updown_state&kind=vm&cf_snmp_exporter_module=if_full")
+    assert state["kind"] == "vm" and "kind" not in state["filter"]
+    _run_queued(bg)
+    assert edit_env.fetched == [{"kind": "vm", "cf_snmp_exporter_module": "if_full"}]
+
+
+def test_refresh_device_counts_adds_vms(monkeypatch) -> None:
+    fake_nb = SimpleNamespace(
+        endpoint=lambda kind: SimpleNamespace(count=lambda **kw: 3 if kind == "device" else 2),
+        _valid_modules=frozenset({"if_mib"}),
+    )
+    fake_snmp = SimpleNamespace(auths=["public_v2"], modules=["if_mib"])
+    fake_engine = SimpleNamespace(auth_field="snmp_auth_profile", module_field="snmp_exporter_module")
+    monkeypatch.setattr(server, "_make_clients", lambda: (fake_nb, fake_snmp, fake_engine, "drop"))
+    server._refresh_device_counts()
+    assert server.netbox_devices_by_auth.labels(profile="public_v2")._value.get() == 5
+    assert server.netbox_devices_by_module.labels(module="if_mib")._value.get() == 5

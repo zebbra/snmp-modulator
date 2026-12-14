@@ -33,24 +33,26 @@ class FakeNetboxClient:
     def get_polling_step_values(self, field_name):
         return None
 
-    def touch(self, device_id):
+    def touch(self, device_id, kind="device"):
         self.touch_calls.append(device_id)
 
-    def update_auth_profile(self, device_id, profile):
+    def update_auth_profile(self, device_id, profile, kind="device"):
         self.auth_updates.append((device_id, profile))
 
-    def apply_tag_changes(self, device_id, add_tags, remove_tags):
+    def apply_tag_changes(self, device_id, add_tags, remove_tags, kind="device"):
         self.tag_updates.append((device_id, list(add_tags), list(remove_tags)))
 
     def update_snmp_modules(self, device_id, modules, add_tags=(), remove_tags=(),
                             polling_interval=None, polling_timeout=None,
-                            fast_modules=None, fast_polling_interval=None, fast_polling_timeout=None):
+                            fast_modules=None, fast_polling_interval=None, fast_polling_timeout=None,
+                            kind="device"):
         self.module_updates.append((device_id, list(modules), list(add_tags), list(remove_tags)))
         self.fast_module_updates.append((device_id, list(fast_modules) if fast_modules is not None else None))
         self.polling_updates.append((device_id, polling_interval, polling_timeout))
         self.fast_polling_updates.append((device_id, fast_polling_interval, fast_polling_timeout))
 
-    def update_polling(self, device_id, interval=None, timeout=None, fast_interval=None, fast_timeout=None):
+    def update_polling(self, device_id, interval=None, timeout=None, fast_interval=None, fast_timeout=None,
+                       kind="device"):
         self.polling_updates.append((device_id, interval, timeout))
         self.fast_polling_updates.append((device_id, fast_interval, fast_timeout))
 
@@ -1054,3 +1056,62 @@ def test_liveness_none_disables_the_check(tmp_path) -> None:
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+# ── virtual machines ─────────────────────────────────────────────────────────
+
+class KindRecordingNetboxClient(FakeNetboxClient):
+    def __init__(self):
+        super().__init__()
+        self.kinds: list = []
+
+    def update_snmp_modules(self, device_id, modules, *args, kind="device", **kwargs):
+        self.kinds.append(("modules", kind))
+        super().update_snmp_modules(device_id, modules, *args, **kwargs)
+
+    def update_auth_profile(self, device_id, profile, kind="device"):
+        self.kinds.append(("auth", kind))
+        super().update_auth_profile(device_id, profile)
+
+
+def test_vm_result_carries_kind_and_commit_writes_to_the_vm(tmp_path) -> None:
+    engine = _engine(tmp_path, MAPPING_PIN_TAG)
+    nb = KindRecordingNetboxClient()
+    snmp = FakeSnmpExporterClient(
+        modules=["if_mib"], auths=[],
+        probe_results={"if_mib": ModuleTestResult(module="if_mib", useful=True, metric_count=5, duration_seconds=0.2)},
+    )
+    mod = Modulator(nb, snmp, engine, module_policy="drop")
+    result = mod.process_device(_device(snmp_auth_profile="public_v2", kind="vm",
+                                        nb_device=SimpleNamespace(tags=[])))
+    assert result.kind == "vm" and result.final_modules == ["if_mib"]
+    assert nb.kinds == [("modules", "vm")]
+
+
+def test_pinned_vm_skipped_on_batch_run(tmp_path) -> None:
+    engine = _engine(tmp_path, MAPPING_PIN_TAG)
+    nb = FakeNetboxClient()
+    mod = Modulator(nb, FakeSnmpExporterClient(modules=["if_mib"]), engine, module_policy="drop", honor_pins=True)
+    result = mod.process_device(_tagged_device("pin-snmp", kind="vm"))
+    assert result.skipped == "pinned" and result.kind == "vm"
+    assert nb.module_updates == []
+
+
+MAPPING_KIND = """
+modules:
+  policy: drop
+rules:
+  - name: vms
+    match:
+      kind: vm
+    modules:
+      try: [hrSystem]
+"""
+
+
+def test_rule_can_match_on_kind(tmp_path) -> None:
+    engine = _engine(tmp_path, MAPPING_KIND)
+    vm = _device(kind="vm", nb_device=SimpleNamespace(tags=[]))
+    dev = _device(nb_device=SimpleNamespace(tags=[]))
+    assert [r["name"] for r in engine.explain(vm, known_modules=["hrSystem"])["matched_rules"]] == ["vms"]
+    assert engine.explain(dev, known_modules=["hrSystem"])["matched_rules"] == []
