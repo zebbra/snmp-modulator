@@ -58,7 +58,7 @@ class FakeNetboxClient:
         self._errors = errors or {}
         self.bulk_calls: list = []
 
-    def bulk_set_modules(self, field_name, updates, changelog_message, chunk_size=100):
+    def bulk_set_modules(self, field_name, updates, changelog_message, chunk_size=100, kind="device"):
         self.bulk_calls.append((field_name, dict(updates), changelog_message))
         return {d: e for d, e in self._errors.items() if d in updates}
 
@@ -201,3 +201,35 @@ def test_bulk_set_modules_retries_failed_chunk_device_by_device() -> None:
     errors = _bulk_client(endpoint).bulk_set_modules("f", {1: ["a"], 2: ["b"], 3: ["c"]}, "msg", chunk_size=3)
     assert list(errors) == [2]
     assert endpoint.calls == [[1, 2, 3], [1], [2], [3]]
+
+
+# ── virtual machines ─────────────────────────────────────────────────────────
+
+class KindRecordingNetboxClient(FakeNetboxClient):
+    def bulk_set_modules(self, field_name, updates, changelog_message, chunk_size=100, kind="device"):
+        self.bulk_calls.append((kind, dict(updates)))
+        return {d: e for (k, d), e in self._errors.items() if k == kind and d in updates}
+
+
+def test_module_editor_writes_devices_and_vms_with_same_id_separately(tmp_path) -> None:
+    engine = _engine(tmp_path)
+    nb = KindRecordingNetboxClient(errors={("vm", 1): "400 invalid"})
+    devices = [
+        DeviceInfo(id=1, name="sw1", primary_ip="10.0.0.1", snmp_auth_profile="v2",
+                   current_modules=["if_full"], nb_device=SimpleNamespace(tags=[])),
+        DeviceInfo(id=1, name="vm1", primary_ip="10.0.1.1", snmp_auth_profile="v2",
+                   current_modules=["if_full"], nb_device=SimpleNamespace(tags=[]), kind="vm"),
+    ]
+    results = ModuleEditor(nb, engine).run(devices, ["if_updown_state"], set())
+    assert sorted(nb.bulk_calls) == [
+        ("device", {1: ["if_full", "if_updown_state"]}), ("vm", {1: ["if_full", "if_updown_state"]}),
+    ]
+    assert [(r.kind, r.error) for r in results] == [("device", None), ("vm", "400 invalid")]
+
+
+def test_bulk_set_modules_kind_vm_uses_vm_endpoint() -> None:
+    dev_ep, vm_ep = FakeBulkEndpoint(), FakeBulkEndpoint()
+    client = _bulk_client(dev_ep)
+    client.nb.virtualization = SimpleNamespace(virtual_machines=vm_ep)
+    assert client.bulk_set_modules("f", {1: ["a"]}, "msg", kind="vm") == {}
+    assert dev_ep.calls == [] and vm_ep.calls == [[1]]
