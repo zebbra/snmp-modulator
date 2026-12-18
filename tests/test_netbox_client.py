@@ -184,3 +184,82 @@ def test_update_polling_touches_when_value_changes() -> None:
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+# ── virtual machines ─────────────────────────────────────────────────────────
+
+def _vm_client(devices=(), vms=()) -> NetboxClient:
+    client = _client(list(devices))
+    client.nb.virtualization = SimpleNamespace(virtual_machines=FakeDeviceEndpoint(list(vms)))
+    return client
+
+
+def test_get_devices_kind_vm_reads_virtual_machines() -> None:
+    client = _vm_client(
+        devices=[FakeDevice(1, "sw1", primary_ip4=SimpleNamespace(address="10.0.0.1/24"))],
+        vms=[FakeDevice(1, "vm1", primary_ip4=SimpleNamespace(address="10.0.1.1/24"),
+                        custom_fields={"snmp_exporter_module": ["system"]})],
+    )
+    vms = client.get_devices(kind="vm")
+    assert [(v.id, v.name, v.kind, v.primary_ip, v.current_modules) for v in vms] == \
+        [(1, "vm1", "vm", "10.0.1.1", ["system"])]
+    assert [d.kind for d in client.get_devices()] == ["device"]
+
+
+def test_get_devices_rejects_unknown_kind() -> None:
+    with pytest.raises(ValueError):
+        _vm_client().get_devices(kind="cluster")
+
+
+def test_get_device_by_id_kind_vm() -> None:
+    vm = FakeDevice(7, "vm7")
+    client = _vm_client(vms=[vm])
+    client.nb.virtualization.virtual_machines.get = lambda obj_id: vm if obj_id == 7 else None
+    client.nb.dcim.devices.get = lambda obj_id: None
+    assert client.get_device_by_id(7, "vm").kind == "vm"
+    assert client.get_device_by_id(7) is None
+
+
+def _host_client(devices=(), vms=(), ip_addresses=(), vm_ifaces=None):
+    client = _vm_client(devices, vms)
+    client.nb.ipam = SimpleNamespace(ip_addresses=SimpleNamespace(
+        filter=lambda address: [a for a in ip_addresses if a.address == address]))
+    client.nb.virtualization.interfaces = SimpleNamespace(get=lambda id: (vm_ifaces or {}).get(id))
+    return client
+
+
+def test_get_device_by_host_resolves_ip_on_a_vm_interface() -> None:
+    vm = FakeDevice(3, "vm3", primary_ip4=SimpleNamespace(address="10.0.1.3/24"))
+    addr = SimpleNamespace(address="10.0.1.3", assigned_object_type="virtualization.vminterface",
+                           assigned_object=SimpleNamespace(id=30))
+    client = _host_client(vms=[vm], ip_addresses=[addr],
+                          vm_ifaces={30: SimpleNamespace(virtual_machine=SimpleNamespace(id=3))})
+    found = client.get_device_by_host("10.0.1.3")
+    assert (found.id, found.name, found.kind) == (3, "vm3", "vm")
+
+
+def test_get_device_by_host_name_falls_back_to_vms() -> None:
+    def by_name(dev, **kw):
+        return "name__ie" not in kw or dev.name.lower() == kw["name__ie"].lower()
+
+    vm = FakeDevice(4, "VM4", primary_ip4=SimpleNamespace(address="10.0.1.4/24"))
+    client = _host_client(devices=[FakeDevice(4, "sw4", primary_ip4=SimpleNamespace(address="10.0.0.4/24"))])
+    client.nb.dcim.devices = FakeDeviceEndpoint(client.nb.dcim.devices._all, by_name)
+    client.nb.virtualization.virtual_machines = FakeDeviceEndpoint([vm], by_name)
+    found = client.get_device_by_host("vm4")
+    assert (found.id, found.kind) == (4, "vm")
+    assert client.get_device_by_host("sw4").kind == "device"
+
+
+def test_writes_with_kind_vm_go_to_the_vm_endpoint() -> None:
+    dev, vm = RecordingDevice(1), RecordingDevice(1)
+    client = _client_for_writes(dev, touch_field="snmp_modulator_last_updated")
+    client.nb.virtualization = SimpleNamespace(virtual_machines=SimpleNamespace(get=lambda id: vm))
+    client.update_snmp_modules(1, ["if_mib"], kind="vm")
+    client.update_auth_profile(1, "public_v2", kind="vm")
+    client.update_polling(1, interval="5m", kind="vm")
+    client.apply_tag_changes(1, ["fixme-snmp"], [], kind="vm")
+    client.touch(1, kind="vm")
+    assert dev.updates == []
+    assert len(vm.updates) == 5
+    assert vm.updates[0]["custom_fields"]["snmp_exporter_module"] == ["if_mib"]

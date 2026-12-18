@@ -16,10 +16,15 @@ Endpoints:
   GET      /rules                            Loaded mapping.yaml rules/config as JSON
                                                (add ?format=html for a browsable page)
   GET      /rules/match?device_id=<id>       Rules matching one device and their result, no probe
+                                               (vm_id=<id> for a virtual machine)
   GET      /stats                            Device counts by auth/module + module mismatch, as JSON
   GET      /metrics                          Prometheus metrics
   GET      /health                           Liveness check (includes module-mismatch counts)
   GET      /docs                             Swagger UI (auto-generated)
+
+Virtual machines: /probe?host= finds VMs as well as devices. The filter
+endpoints (/probe/netbox, /probe/run, /modules/*) work on devices, or with
+kind=vm on virtual machines.
 
 /probe/netbox passes query parameters directly to pynetbox's dcim.devices.filter(),
 so any NetBox API filter is valid:
@@ -101,6 +106,7 @@ from prometheus_client.multiprocess import MultiProcessCollector
 from modulator import (
     APP_NAME,
     EDIT_PROFILES,
+    KINDS,
     Callbacks,
     MappingEngine,
     ModulationResult,
@@ -329,6 +335,21 @@ _LIVENESS_TLS_VERIFY: bool         = os.getenv("MODULATOR_LIVENESS_TLS_VERIFY", 
 # Anything else (slashes, question marks, dots, etc.) is rejected before reaching NetBox.
 _VALID_FILTER_KEY = re.compile(r"^[a-zA-Z0-9_]+$")
 
+
+def _pop_kind(grouped: dict) -> str:
+    """Take the reserved `kind` param (device | vm, default device) out of the
+    query groups, so it isn't forwarded to NetBox as a filter."""
+    kind = grouped.pop("kind", ["device"])[-1]
+    if kind not in KINDS:
+        raise HTTPException(status_code=400, detail=f"kind must be one of {list(KINDS)}")
+    return kind
+
+
+def _obj_key(kind: str, obj_id: int) -> str:
+    """Key of a device or VM in file-backed state: the bare id for a device (as
+    before VMs existed), vm:<id> for a VM, so the two id spaces can't collide."""
+    return str(obj_id) if kind == "device" else f"{kind}:{obj_id}"
+
 # ── Auth ──────────────────────────────────────────────────────────────────────
 
 async def require_auth(authorization: Annotated[str, Header()] = "") -> None:
@@ -505,10 +526,13 @@ def _refresh_device_counts() -> None:
     if only_in_snmp:
         logger.warning("Module(s) in snmp-exporter but not in NetBox: %s", only_in_snmp)
 
+    def _count(**kwargs) -> int:
+        return sum(nb.endpoint(kind).count(**kwargs) for kind in KINDS)
+
     auth_ok = mod_ok = 0
     for profile in snmp.auths:
         try:
-            n = nb.nb.dcim.devices.count(**{f"cf_{engine.auth_field}": profile})
+            n = _count(**{f"cf_{engine.auth_field}": profile})
             netbox_devices_by_auth.labels(profile=profile).set(n)
             auth_ok += 1
         except Exception as exc:
@@ -516,7 +540,7 @@ def _refresh_device_counts() -> None:
 
     for module in snmp.modules:
         try:
-            n = nb.nb.dcim.devices.count(**{f"cf_{engine.module_field}": module})
+            n = _count(**{f"cf_{engine.module_field}": module})
             netbox_devices_by_module.labels(module=module).set(n)
             mod_ok += 1
         except Exception as exc:
@@ -853,11 +877,13 @@ async def probe_netbox(
     """
     Trigger a probe for all devices matching an arbitrary NetBox filter.
 
-    All query parameters are forwarded directly to `dcim.devices.filter()`:
+    All query parameters are forwarded directly to `dcim.devices.filter()`,
+    or with `kind=vm` to `virtualization.virtual_machines.filter()`:
 
         /probe/netbox?role_id=4&last_updated__lt=2025-10-01
         /probe/netbox?site=dc1&tag=snmp-ready
         /probe/netbox?manufacturer=cisco
+        /probe/netbox?kind=vm&cluster=prod
 
     Returns immediately (202); probe runs in the background.
     Duplicate requests with the same filter set are dropped.
@@ -865,6 +891,7 @@ async def probe_netbox(
     grouped: dict = {}
     for k, v in request.query_params.multi_items():
         grouped.setdefault(k, []).append(v)
+    kind = _pop_kind(grouped)
     filter_params = {k: v[0] if len(v) == 1 else v for k, v in grouped.items()}
 
     # Reject obviously-malformed filter keys early — protects against pynetbox
@@ -879,20 +906,20 @@ async def probe_netbox(
             ),
         )
 
-    job_key = "netbox:" + "&".join(f"{k}={v}" for k, v in sorted(filter_params.items()))
+    job_key = f"netbox:{kind}:" + "&".join(f"{k}={v}" for k, v in sorted(filter_params.items()))
 
     with _in_flight_lock:
         if job_key in _in_flight:
-            return {"status": "skipped", "filter": filter_params, "reason": "already in progress"}
+            return {"status": "skipped", "kind": kind, "filter": filter_params, "reason": "already in progress"}
         _in_flight.add(job_key)
     probe_queued.inc()
 
     def fetch(nb: NetboxClient):
-        return nb.get_devices(**filter_params)
+        return nb.get_devices(kind=kind, **filter_params)
 
     background_tasks.add_task(_run_probe, job_key, fetch)
-    logger.info("Probe queued for NetBox filter %s", filter_params)
-    return {"status": "queued", "filter": filter_params}
+    logger.info("Probe queued for NetBox %s filter %s", kind, filter_params)
+    return {"status": "queued", "kind": kind, "filter": filter_params}
 
 
 # ── Bulk module edit ──────────────────────────────────────────────────────────
@@ -963,7 +990,7 @@ def _split_modules(values: list) -> list:
 def _run_edit(job_id: str, state: dict, nb: NetboxClient, editor: ModuleEditor, filter_params: dict) -> None:
     start = time.time()
     try:
-        devices = nb.get_devices(**filter_params)
+        devices = nb.get_devices(kind=state.get("kind", "device"), **filter_params)
         results = editor.run(
             devices, state["add"], state["remove"],
             add_only_if_removed=state["op"] == "replace", callbacks=_ServerCallbacks(),
@@ -1008,6 +1035,7 @@ async def _start_edit(
     validate, resolve the target field, queue the job, return its id.
     `grouped` is the query string minus the op's own params."""
     profile = grouped.pop("profile", ["normal"])[-1]
+    kind = _pop_kind(grouped)
     filter_params = {k: v[0] if len(v) == 1 else v for k, v in grouped.items()}
 
     if overlap := sorted(set(add) & set(remove)):
@@ -1049,7 +1077,7 @@ async def _start_edit(
     job_id = uuid.uuid4().hex
     state = {
         "status": "running", "job": job_id, "op": op, "started": time.time(),
-        "field": editor.field_name, "profile": profile, "add": add, "remove": remove,
+        "field": editor.field_name, "profile": profile, "kind": kind, "add": add, "remove": remove,
         "filter": filter_params, "dry_run": _DRY_RUN,
     }
     _write_edit_job(job_id, state)
@@ -1062,7 +1090,8 @@ async def _start_edit(
 _EDIT_DOC_COMMON = """
     No probing and no mapping.yaml rules — a plain NetBox edit, for a fast
     fleet-wide rollout. Every query parameter other than the ones above is a
-    NetBox filter, exactly as for `/probe/netbox`. `profile=fast` targets the
+    NetBox filter, exactly as for `/probe/netbox` (`kind=vm` edits virtual
+    machines instead of devices). `profile=fast` targets the
     fast-profile field instead of the normal one; a module to add that already
     sits in the other profile's field stays where it is. Pinned devices are
     skipped, `touch_field` is not set (this isn't a probe), and the server-wide
@@ -1176,7 +1205,7 @@ async def modules_result(
 _RUN_DIR: str = os.path.join(_MULTIPROC_DIR or tempfile.gettempdir(), "modulator-probe-run")
 _RUN_MAX_DEVICES: int = int(os.getenv("MODULATOR_RUN_MAX_DEVICES", "20"))
 _RUN_CACHE_TTL: float = float(os.getenv("MODULATOR_RUN_CACHE_TTL", "1800"))
-_RUN_PARAMS = {"dry_run", "limit"}
+_RUN_PARAMS = {"dry_run", "limit", "kind"}
 _RUN_FINAL = ("ok", "skipped", "unreachable", "error", "cancelled")
 
 
@@ -1244,7 +1273,7 @@ def _utc_now() -> str:
 
 def _run_entry(device, fast: bool) -> dict:
     entry = {
-        "device_id": device.id, "device_name": device.name, "host": device.primary_ip,
+        "device_id": device.id, "kind": device.kind, "device_name": device.name, "host": device.primary_ip,
         "status": "queued", "changed": None, "reason": None, "source": None, "duration_s": None,
         "previous_modules": sorted(device.current_modules), "final_modules": None,
         "auth_profile_old": device.snmp_auth_profile or None, "auth_profile_new": None,
@@ -1282,7 +1311,9 @@ def _store_run_cache(device, result: ModulationResult) -> None:
     cache = _read_json(_run_path("cache.json")) or {}
     cutoff = time.time() - _RUN_CACHE_TTL
     cache = {k: v for k, v in cache.items() if v["ts"] >= cutoff}
-    cache[str(device.id)] = {"ts": time.time(), "auth_old": device.snmp_auth_profile, "result": asdict(result)}
+    cache[_obj_key(device.kind, device.id)] = {
+        "ts": time.time(), "auth_old": device.snmp_auth_profile, "result": asdict(result),
+    }
     _write_json(_run_path("cache.json"), cache)
 
 
@@ -1290,7 +1321,7 @@ def _pop_run_cache(device) -> Optional[ModulationResult]:
     """The cached dry-run result for this device, if it is fresh and NetBox
     still holds what the dry run saw. One-shot, like _pop_cached_dry_run."""
     cache = _read_json(_run_path("cache.json")) or {}
-    entry = cache.pop(str(device.id), None)
+    entry = cache.pop(_obj_key(device.kind, device.id), None)
     if entry is None:
         return None
     _write_json(_run_path("cache.json"), cache)
@@ -1323,7 +1354,7 @@ def _probe_run_worker(run: dict, devices: dict) -> None:
                 entry["status"] = "cancelled"
                 save()
                 continue
-            device = devices[entry["device_id"]]
+            device = devices[_obj_key(entry.get("kind", "device"), entry["device_id"])]
             with _probe_semaphore:
                 entry["status"] = "running"
                 save()
@@ -1399,7 +1430,8 @@ async def probe_run(
 ) -> dict:
     """
     Start a bulk probe of every device the NetBox device filter in the query
-    selects (`?id=1&id=2`, `?site=dc1&role=switch`, …). Returns at once;
+    selects (`?id=1&id=2`, `?site=dc1&role=switch`, …), or with `kind=vm`
+    every virtual machine the VM filter selects. Returns at once;
     GET /probe/run shows the progress and each device's result, DELETE
     /probe/run cancels the devices not started yet.
 
@@ -1414,7 +1446,9 @@ async def probe_run(
     modules and auth profile in NetBox are still the same; otherwise it
     probes again (source=probe).
     """
-    grouped = {k: v for k, v in _query_groups(request).items() if k not in _RUN_PARAMS}
+    all_groups = _query_groups(request)
+    kind = _pop_kind(all_groups)
+    grouped = {k: v for k, v in all_groups.items() if k not in _RUN_PARAMS}
     nb_filter = {k: v[0] if len(v) == 1 else v for k, v in grouped.items()}
     if not nb_filter:
         raise HTTPException(status_code=400, detail="no devices selected: pass a NetBox device filter (id=…, site=…)")
@@ -1426,7 +1460,7 @@ async def probe_run(
 
     def _select():
         nb, _, engine, _ = _make_clients()
-        return nb.get_devices(**nb_filter), engine
+        return nb.get_devices(kind=kind, **nb_filter), engine
     try:
         selected, engine = await asyncio.to_thread(_select)
     except Exception as exc:
@@ -1445,17 +1479,17 @@ async def probe_run(
         else:
             counts["queued"] += 1
             entries.append(_run_entry(d, fast))
-    result = {"dry_run": dry_run, **counts, "max_devices": _RUN_MAX_DEVICES, "netbox_filter": nb_filter}
+    result = {"dry_run": dry_run, "kind": kind, **counts, "max_devices": _RUN_MAX_DEVICES, "netbox_filter": nb_filter}
     if not counts["queued"]:
         return {"status": "none", **result}
 
     if not _claim_run_lock():
         raise HTTPException(status_code=409, detail="run active")
     _remove(_run_path("cancel"))
-    run = {"status": "running", "dry_run": dry_run, "started": _utc_now(), "finished": None,
+    run = {"status": "running", "dry_run": dry_run, "kind": kind, "started": _utc_now(), "finished": None,
            "netbox_filter": nb_filter, "devices": entries}
     _write_json(_run_path("run.json"), run)
-    _start_run_worker(run, {d.id: d for d in selected})
+    _start_run_worker(run, {_obj_key(d.kind, d.id): d for d in selected})
     logger.info("probe/run%s: %s (filter=%r)", " [dry-run]" if dry_run else "", counts, nb_filter)
     return {"status": "running", **result}
 
@@ -1520,17 +1554,23 @@ async def rules(
     summary="Which rules match a device and what they resolve to, without probing",
 )
 async def rules_match(
-    device_id: Annotated[int, Query(description="NetBox device ID")],
+    device_id: Annotated[Optional[int], Query(description="NetBox device ID")] = None,
+    vm_id: Annotated[Optional[int], Query(description="NetBox virtual machine ID (instead of device_id)")] = None,
 ) -> dict:
     """
     Evaluates the current mapping file against one NetBox device the same way a
     run does, but without probing or writing. try sets are what a run *would*
     probe; which of them land in NetBox depends on the probe and module_policy.
-    404 if the device doesn't exist.
+    404 if the device doesn't exist. Pass `vm_id` instead of `device_id` for a
+    virtual machine.
     """
+    if (device_id is None) == (vm_id is None):
+        raise HTTPException(status_code=400, detail="pass exactly one of device_id or vm_id")
+    kind, obj_id = ("device", device_id) if vm_id is None else ("vm", vm_id)
+
     def _explain() -> Optional[dict]:
         nb, snmp, engine, _ = _make_clients()
-        device = nb.get_device_by_id(device_id)
+        device = nb.get_device_by_id(obj_id, kind)
         if device is None:
             return None
         return engine.explain(device, known_modules=snmp.modules, known_auths=snmp.auths)
@@ -1540,7 +1580,7 @@ async def rules_match(
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"rule evaluation failed: {exc}") from exc
     if result is None:
-        raise HTTPException(status_code=404, detail=f"device {device_id} not found")
+        raise HTTPException(status_code=404, detail=f"{'VM' if kind == 'vm' else 'device'} {obj_id} not found")
     return {**result, "version": __version__}
 
 

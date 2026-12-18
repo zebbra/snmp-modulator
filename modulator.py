@@ -7,7 +7,7 @@ the snmp_exporter_module custom field with only modules that return
 useful data (per the mapping YAML).
 """
 
-__version__ = "1.13.1"
+__version__ = "1.14.0"
 
 import logging
 import re
@@ -31,6 +31,10 @@ logger = logging.getLogger(APP_NAME)
 MODULE_POLICIES   = ("use", "try", "drop")
 EXISTING_POLICIES = MODULE_POLICIES   # backward-compat alias
 AUTH_POLICIES     = ("use", "try", "drop")
+
+# What the modulator works on: NetBox devices and virtual machines. The kind is
+# carried with every object, since a device and a VM can share the same id.
+KINDS = ("device", "vm")
 
 # ── Duration helpers ──────────────────────────────────────────────────────────
 
@@ -220,6 +224,7 @@ class DeviceInfo:
     polling_interval_fast: Optional[str] = None
     polling_timeout_fast:  Optional[str] = None
     nb_device: Any = None       # raw pynetbox Record for flexible match key traversal
+    kind: str = "device"        # "device" (dcim.device) | "vm" (virtualization.virtualmachine)
 
 
 @dataclass
@@ -259,6 +264,7 @@ class ModulationResult:
     unreachable: bool = False                # all probes returned useless; existing module list preserved
     skipped: Optional[str] = None            # reason the device was skipped entirely, e.g. "pinned" (not an error)
     error: Optional[str] = None
+    kind: str = "device"                     # DeviceInfo.kind of the object this result belongs to
 
 
 # ── NetBox client ─────────────────────────────────────────────────────────────
@@ -372,10 +378,19 @@ class NetboxClient:
             return None
         return sorted(set(steps))
 
-    def get_devices(self, **netbox_filter_kwargs) -> list:
+    def endpoint(self, kind: str = "device"):
+        """The pynetbox endpoint for a kind: dcim.devices or virtualization.virtual_machines."""
+        if kind == "device":
+            return self.nb.dcim.devices
+        if kind == "vm":
+            return self.nb.virtualization.virtual_machines
+        raise ValueError(f"kind must be one of {KINDS}, got {kind!r}")
+
+    def get_devices(self, kind: str = "device", **netbox_filter_kwargs) -> list:
         """
-        Fetch devices from NetBox using arbitrary filter kwargs passed directly to
-        pynetbox's dcim.devices.filter().  has_primary_ip=True is always injected.
+        Fetch devices (kind="device") or virtual machines (kind="vm") from NetBox
+        using arbitrary filter kwargs passed directly to pynetbox's filter() on
+        that endpoint.  has_primary_ip=True is always injected.
 
         Returns list[DeviceInfo].  Devices without primary_ip4 or the configured
         auth field are logged and skipped.
@@ -384,34 +399,36 @@ class NetboxClient:
         fleet. If the caller passed any user filter and the count equals the
         unfiltered total, refuse rather than probe everything by accident.
         """
+        ep = self.endpoint(kind)
+        label = "VM" if kind == "vm" else "device"
         netbox_filter_kwargs.setdefault("has_primary_ip", True)
 
         user_filters = {k: v for k, v in netbox_filter_kwargs.items() if k != "has_primary_ip"}
         if user_filters:
-            filtered_count   = self.nb.dcim.devices.count(**netbox_filter_kwargs)
-            unfiltered_count = self.nb.dcim.devices.count(has_primary_ip=True)
+            filtered_count   = ep.count(**netbox_filter_kwargs)
+            unfiltered_count = ep.count(has_primary_ip=True)
             if unfiltered_count > 1 and filtered_count == unfiltered_count:
                 logger.error(
-                    "NetBox filter %s matched all %d eligible devices — refusing "
+                    "NetBox filter %s matched all %d eligible %ss — refusing "
                     "(likely typo or unknown filter key)",
-                    user_filters, unfiltered_count,
+                    user_filters, unfiltered_count, label,
                 )
                 return []
 
         devices = []
-        for dev in self.nb.dcim.devices.filter(**netbox_filter_kwargs):
+        for dev in ep.filter(**netbox_filter_kwargs):
             if not dev.primary_ip4:
-                logger.warning("Device %r has no primary_ip4 — skipping", dev.name)
+                logger.warning("%s %r has no primary_ip4 — skipping", label.capitalize(), dev.name)
                 continue
 
-            devices.append(self.device_info(dev))
+            devices.append(self.device_info(dev, kind))
 
-        logger.info("Fetched %d eligible device(s) from NetBox", len(devices))
+        logger.info("Fetched %d eligible %s(s) from NetBox", len(devices), label)
         return devices
 
-    def device_info(self, dev: Any) -> DeviceInfo:
-        """Build a DeviceInfo from a pynetbox device Record. primary_ip is "" when
-        the device has no primary_ip4 (get_devices skips those; callers that only
+    def device_info(self, dev: Any, kind: str = "device") -> DeviceInfo:
+        """Build a DeviceInfo from a pynetbox device or VM Record. primary_ip is ""
+        when it has no primary_ip4 (get_devices skips those; callers that only
         evaluate rules, like /rules/match, don't need an IP)."""
         cf = dev.custom_fields or {}
         return DeviceInfo(
@@ -433,12 +450,13 @@ class NetboxClient:
                 (cf.get(self._fast_timeout_field) or None) if self._fast_timeout_field else None
             ),
             nb_device=dev,
+            kind=kind,
         )
 
-    def get_device_by_id(self, device_id: int) -> Optional[DeviceInfo]:
-        """Single device by NetBox ID, no eligibility filter. None if it doesn't exist."""
-        dev = self.nb.dcim.devices.get(device_id)
-        return self.device_info(dev) if dev else None
+    def get_device_by_id(self, device_id: int, kind: str = "device") -> Optional[DeviceInfo]:
+        """Single device or VM by NetBox ID, no eligibility filter. None if it doesn't exist."""
+        dev = self.endpoint(kind).get(device_id)
+        return self.device_info(dev, kind) if dev else None
 
     @staticmethod
     def _flatten_multiselect(raw: Any) -> list:
@@ -449,35 +467,50 @@ class NetboxClient:
 
     def get_device_by_host(self, host: str) -> Optional[DeviceInfo]:
         """
-        Look up a single device by IP address or name (exact, case-insensitive).
+        Look up a single device or VM by IP address or name (exact, case-insensitive).
+        Devices are tried before VMs at every step.
         Returns None if not found or if the device is ineligible (no IP / no auth field).
         """
-        dev = None
+        found = None   # (kind, id)
 
-        # Try primary IP match via IPAM
+        # Try IP match via IPAM: the IP's interface leads to its device or VM
         for addr in self.nb.ipam.ip_addresses.filter(address=host):
-            if addr.assigned_object_type == "dcim.interface" and addr.assigned_object:
+            if not addr.assigned_object:
+                continue
+            if addr.assigned_object_type == "dcim.interface":
                 iface = self.nb.dcim.interfaces.get(addr.assigned_object.id)
                 if iface and iface.device:
-                    dev = self.nb.dcim.devices.get(iface.device.id)
+                    found = ("device", iface.device.id)
+                    break
+            elif addr.assigned_object_type == "virtualization.vminterface":
+                iface = self.nb.virtualization.interfaces.get(addr.assigned_object.id)
+                if iface and iface.virtual_machine:
+                    found = ("vm", iface.virtual_machine.id)
                     break
 
-        # Fall back to device primary_ip4 scan
-        if not dev:
-            for candidate in self.nb.dcim.devices.filter(q=host, has_primary_ip=True):
-                if candidate.primary_ip4 and candidate.primary_ip4.address.split("/")[0] == host:
-                    dev = candidate
+        # Fall back to a primary_ip4 scan
+        if not found:
+            for kind in KINDS:
+                for candidate in self.endpoint(kind).filter(q=host, has_primary_ip=True):
+                    if candidate.primary_ip4 and candidate.primary_ip4.address.split("/")[0] == host:
+                        found = (kind, candidate.id)
+                        break
+                if found:
                     break
 
         # Fall back to name match
-        if not dev:
-            results = list(self.nb.dcim.devices.filter(name__ie=host, has_primary_ip=True))
-            dev = results[0] if results else None
+        if not found:
+            for kind in KINDS:
+                results = list(self.endpoint(kind).filter(name__ie=host, has_primary_ip=True))
+                if results:
+                    found = (kind, results[0].id)
+                    break
 
-        if not dev:
+        if not found:
             return None
 
-        results = self.get_devices(id=dev.id)
+        kind, obj_id = found
+        results = self.get_devices(kind=kind, id=obj_id)
         return results[0] if results else None
 
     def update_snmp_modules(self, device_id: int, modules: list,
@@ -486,7 +519,8 @@ class NetboxClient:
                             polling_timeout: Optional[str] = None,
                             fast_modules: Optional[list] = None,
                             fast_polling_interval: Optional[str] = None,
-                            fast_polling_timeout: Optional[str] = None) -> None:
+                            fast_polling_timeout: Optional[str] = None,
+                            kind: str = "device") -> None:
         """Update the module multi-select custom field, optionally batching tag/polling
         changes and the fast-profile module field/interval/timeout (when configured)."""
         if self._valid_modules is not None:
@@ -494,7 +528,7 @@ class NetboxClient:
             if unknown:
                 logger.warning("Dropping module(s) not in NetBox choices: %s", unknown)
                 modules = [m for m in modules if m in self._valid_modules]
-        dev = self.nb.dcim.devices.get(device_id)
+        dev = self.endpoint(kind).get(device_id)
         cf = {self._module_field: modules}
         if polling_interval is not None:
             cf[self._interval_field] = polling_interval
@@ -519,9 +553,9 @@ class NetboxClient:
         dev.update(payload)
 
     def bulk_set_modules(self, field_name: str, updates: dict, changelog_message: str,
-                         chunk_size: int = 100) -> dict:
-        """Set a module multi-select field on many devices via NetBox bulk PATCH
-        ({device_id: modules}), chunk_size devices per request. Only that one
+                         chunk_size: int = 100, kind: str = "device") -> dict:
+        """Set a module multi-select field on many devices (or VMs, kind="vm")
+        via NetBox bulk PATCH ({device_id: modules}), chunk_size per request. Only that one
         custom field is sent — NetBox merges custom_fields on PATCH, so every
         other field (incl. touch_field) stays as it is.
 
@@ -530,19 +564,21 @@ class NetboxClient:
         def _item(device_id, modules):
             return {"id": device_id, "custom_fields": {field_name: modules}, "changelog_message": changelog_message}
 
+        ep = self.endpoint(kind)
+        label = "VM" if kind == "vm" else "device"
         errors = {}
         items = list(updates.items())
         for i in range(0, len(items), chunk_size):
             chunk = items[i:i + chunk_size]
             try:
-                self.nb.dcim.devices.update([_item(d, m) for d, m in chunk])
+                ep.update([_item(d, m) for d, m in chunk])
             except Exception as exc:
-                logger.warning("Bulk update of %d device(s) failed (%s) — retrying one by one", len(chunk), exc)
+                logger.warning("Bulk update of %d %s(s) failed (%s) — retrying one by one", len(chunk), label, exc)
                 for d, m in chunk:
                     try:
-                        self.nb.dcim.devices.update([_item(d, m)])
+                        ep.update([_item(d, m)])
                     except Exception as exc2:
-                        logger.error("Updating %s on device %d failed: %s", field_name, d, exc2)
+                        logger.error("Updating %s on %s %d failed: %s", field_name, label, d, exc2)
                         errors[d] = str(exc2)
         return errors
 
@@ -550,7 +586,8 @@ class NetboxClient:
                        interval: Optional[str] = None,
                        timeout: Optional[str] = None,
                        fast_interval: Optional[str] = None,
-                       fast_timeout: Optional[str] = None) -> None:
+                       fast_timeout: Optional[str] = None,
+                       kind: str = "device") -> None:
         """Update polling interval/timeout fields standalone (when modules unchanged)."""
         cf = {}
         if interval is not None:
@@ -564,30 +601,30 @@ class NetboxClient:
         if cf:
             if self._touch_field:
                 cf[self._touch_field] = date.today().isoformat()
-            dev = self.nb.dcim.devices.get(device_id)
+            dev = self.endpoint(kind).get(device_id)
             dev.update({"custom_fields": cf})
 
-    def update_auth_profile(self, device_id: int, profile: str) -> None:
+    def update_auth_profile(self, device_id: int, profile: str, kind: str = "device") -> None:
         """Update the SNMP auth profile text custom field."""
         cf = {self._auth_field: profile}
         if self._touch_field:
             cf[self._touch_field] = date.today().isoformat()
-        dev = self.nb.dcim.devices.get(device_id)
+        dev = self.endpoint(kind).get(device_id)
         dev.update({"custom_fields": cf})
 
-    def apply_tag_changes(self, device_id: int, add_tags: list, remove_tags: list) -> None:
-        """Add/remove tags on a device (standalone, when no module update is needed)."""
-        dev = self.nb.dcim.devices.get(device_id)
+    def apply_tag_changes(self, device_id: int, add_tags: list, remove_tags: list, kind: str = "device") -> None:
+        """Add/remove tags on a device or VM (standalone, when no module update is needed)."""
+        dev = self.endpoint(kind).get(device_id)
         payload = {"tags": self._compute_tags(dev, add_tags, remove_tags)}
         if self._touch_field:
             payload["custom_fields"] = {self._touch_field: date.today().isoformat()}
         dev.update(payload)
 
-    def touch(self, device_id: int) -> None:
+    def touch(self, device_id: int, kind: str = "device") -> None:
         """Stamp the touch field alone, for a successful reconcile that changed nothing else."""
         if not self._touch_field:
             return
-        dev = self.nb.dcim.devices.get(device_id)
+        dev = self.endpoint(kind).get(device_id)
         dev.update({"custom_fields": {self._touch_field: date.today().isoformat()}})
 
     def _compute_tags(self, dev, add_slugs: list, remove_slugs: list) -> list:
@@ -801,6 +838,14 @@ def _get_field(obj: Any, dotted_path: str) -> Any:
             return None
         obj = obj.get(part) if isinstance(obj, dict) else getattr(obj, part, None)
     return obj
+
+
+def _device_field(device: "DeviceInfo", dotted_path: str) -> Any:
+    """A match key's value for a device: the pseudo key `kind` ("device" | "vm"),
+    else the dotted path on its NetBox record."""
+    if dotted_path == "kind":
+        return device.kind
+    return _get_field(device.nb_device, dotted_path)
 
 
 class MappingEngine:
@@ -1100,7 +1145,7 @@ class MappingEngine:
     def _match_rule(self, rule: dict, device: DeviceInfo) -> bool:
         """All patterns in compiled_match must match. Absent key = wildcard."""
         for field_path, pattern in rule["compiled_match"].items():
-            matched, display = self._match_field(pattern, _get_field(device.nb_device, field_path))
+            matched, display = self._match_field(pattern, _device_field(device, field_path))
             logger.debug(
                 "  rule %-40s  %s  %-45s  pattern=%-30s  value=%r",
                 f"[{rule['name']}]",
@@ -1131,7 +1176,8 @@ class MappingEngine:
         snap = self.snapshot()
         return {
             "schema_version": snap["schema_version"],
-            "device": {"id": device.id, "name": device.name, "primary_ip": device.primary_ip or None},
+            "device": {"id": device.id, "name": device.name, "primary_ip": device.primary_ip or None,
+                       "kind": device.kind},
             "pinned": _is_pinned(device, self.pin_tag),
             "pin_tag": self.pin_tag,
             "module_policy": self.module_policy,
@@ -1143,7 +1189,7 @@ class MappingEngine:
                     "match": [
                         {"field": f, "pattern": p.pattern, "value": self._match_field(p, raw)[1]}
                         for f, p in rule["compiled_match"].items()
-                        for raw in [_get_field(device.nb_device, f)]
+                        for raw in [_device_field(device, f)]
                     ],
                 }
                 for i, rule in enumerate(self._rules) if id(rule) in matched_ids
@@ -1439,7 +1485,7 @@ class Modulator:
             return
         log.info("Tag changes — add=%s remove=%s", add_tags, remove_tags)
         if not self.dry_run:
-            self.nb.apply_tag_changes(device.id, add_tags, remove_tags)
+            self.nb.apply_tag_changes(device.id, add_tags, remove_tags, kind=device.kind)
         else:
             log.info("DRY RUN — would update tags: add=%s remove=%s", add_tags, remove_tags)
 
@@ -1469,7 +1515,7 @@ class Modulator:
         )
 
         if result.auth_changed:
-            self.nb.update_auth_profile(result.device_id, result.auth_profile)
+            self.nb.update_auth_profile(result.device_id, result.auth_profile, kind=result.kind)
 
         if result.changed:
             self.nb.update_snmp_modules(
@@ -1478,12 +1524,15 @@ class Modulator:
                 polling_interval=result.polling_interval, polling_timeout=result.polling_timeout,
                 fast_modules=result.final_modules_fast if self.engine.fast_module_field else None,
                 fast_polling_interval=result.polling_interval_fast, fast_polling_timeout=result.polling_timeout_fast,
+                kind=result.kind,
             )
             log.info("NetBox updated: %s=%s%s", self.engine.module_field, result.final_modules, fast_field_note)
         else:
             touched = False
             if result.pending_add_tags or result.pending_remove_tags:
-                self.nb.apply_tag_changes(result.device_id, result.pending_add_tags, result.pending_remove_tags)
+                self.nb.apply_tag_changes(
+                    result.device_id, result.pending_add_tags, result.pending_remove_tags, kind=result.kind,
+                )
                 touched = True
             any_polling = (
                 result.polling_interval or result.polling_timeout
@@ -1493,10 +1542,11 @@ class Modulator:
                 self.nb.update_polling(
                     result.device_id, interval=result.polling_interval, timeout=result.polling_timeout,
                     fast_interval=result.polling_interval_fast, fast_timeout=result.polling_timeout_fast,
+                    kind=result.kind,
                 )
                 touched = True
             if not touched and success:
-                self.nb.touch(result.device_id)
+                self.nb.touch(result.device_id, kind=result.kind)
 
     def _compare_module_sets(self) -> None:
         """Warn if NetBox module choices and snmp-exporter modules are out of sync."""
@@ -1579,6 +1629,7 @@ class Modulator:
         previous_modules_fast = sorted(device.current_modules_fast)
         return ModulationResult(
             device_id=device.id,
+            kind=device.kind,
             device_name=device.name,
             previous_modules=previous_modules,
             final_modules=previous_modules,
@@ -1643,6 +1694,7 @@ class Modulator:
                     self._apply_handlers(device, matched_rules, success=False, log=log)
                     return ModulationResult(
                         device_id=device.id,
+                        kind=device.kind,
                         device_name=device.name,
                         previous_modules=sorted(device.current_modules),
                         final_modules=sorted(device.current_modules),
@@ -1679,6 +1731,7 @@ class Modulator:
                     self._apply_handlers(device, matched_rules, success=False, log=log)
                     return ModulationResult(
                         device_id=device.id,
+                        kind=device.kind,
                         device_name=device.name,
                         previous_modules=sorted(device.current_modules),
                         final_modules=sorted(device.current_modules),
@@ -1708,6 +1761,7 @@ class Modulator:
                 self._apply_handlers(device, matched_rules, success=False, log=log)
                 return ModulationResult(
                     device_id=device.id,
+                    kind=device.kind,
                     device_name=device.name,
                     previous_modules=sorted(device.current_modules),
                     final_modules=sorted(device.current_modules),
@@ -1909,6 +1963,7 @@ class Modulator:
 
             result = ModulationResult(
                 device_id=device.id,
+                kind=device.kind,
                 device_name=device.name,
                 previous_modules=previous_modules,
                 final_modules=final_modules,
@@ -1964,6 +2019,7 @@ class Modulator:
             log.exception("Failed to process %r: %s", device.name, exc)
             return ModulationResult(
                 device_id=device.id,
+                kind=device.kind,
                 device_name=device.name,
                 previous_modules=sorted(device.current_modules),
                 final_modules=sorted(device.current_modules),
@@ -1990,6 +2046,7 @@ class EditResult:
     in_other_profile: list = field(default_factory=list)  # requested adds left alone: already in the other profile
     skipped: Optional[str] = None   # "pinned"
     error: Optional[str] = None
+    kind: str = "device"
 
 
 def apply_module_edit(current: list, other_profile: list, add: list, remove: list) -> tuple:
@@ -2072,6 +2129,7 @@ class ModuleEditor:
             if self.honor_pins and _is_pinned(device, self.engine.pin_tag):
                 results.append(EditResult(
                     device.id, device.name, list(current), list(current), [], [], False, skipped="pinned",
+                    kind=device.kind,
                 ))
                 continue
             final, added, removed, in_other = apply_module_edit(current, other, add, remove)
@@ -2080,17 +2138,22 @@ class ModuleEditor:
             changed = bool(added or removed)
             results.append(EditResult(
                 device.id, device.name, list(current), final, added, removed, changed, in_other_profile=in_other,
+                kind=device.kind,
             ))
             if changed:
-                updates[device.id] = final
+                updates.setdefault(device.kind, {})[device.id] = final
 
-        errors = {}
-        if updates and not self.dry_run:
-            errors = self.nb.bulk_set_modules(self.field_name, updates, changelog, chunk_size=self.chunk_size)
+        errors = {}   # {(kind, id): error}
+        if not self.dry_run:
+            for kind, kind_updates in updates.items():
+                kind_errors = self.nb.bulk_set_modules(
+                    self.field_name, kind_updates, changelog, chunk_size=self.chunk_size, kind=kind,
+                )
+                errors.update({(kind, d): e for d, e in kind_errors.items()})
 
         for r in results:
-            if r.device_id in errors:
-                r.error = errors[r.device_id]
+            if (r.kind, r.device_id) in errors:
+                r.error = errors[(r.kind, r.device_id)]
                 continue
             if r.skipped:
                 continue

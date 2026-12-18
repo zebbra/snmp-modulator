@@ -200,6 +200,11 @@ Any NetBox field reachable by dot-notation is a valid `match` key:
 `role.slug`, `device_type.manufacturer.slug`, `device_type.model`, `platform.slug`,
 `site.slug`, `status.value`, `custom_fields.<name>`, `name`, `tags`, etc.
 
+The pseudo key `kind` is `device` or `vm` (see [Virtual machines](#virtual-machines)),
+so a rule can target only one of them (`kind: vm`). A VM has no `device_type`, so
+rules keyed on `device_type.*` never match one; `role`, `platform`, `site`,
+`cluster`, `tags`, `name` and custom fields work for both.
+
 List fields (`tags`) match if **any** element matches. Tags are matched by slug.
 
 Absent match keys are wildcards. All patterns are `re.fullmatch` (case-insensitive).
@@ -503,6 +508,22 @@ NetBox filter params are passed directly to `dcim.devices.filter()`:
 /probe/netbox?manufacturer=cisco&last_updated__lt=2025-10-01
 /probe/netbox?tag=discover
 ```
+
+### Virtual machines
+
+The modulator works on NetBox virtual machines the same way as on devices: same
+custom fields, same rules, same `pin_tag`. The custom fields and the pin tag need
+`virtualization.virtualmachine` in their object types.
+
+- `/probe?host=` finds a VM by IP (on a VM interface), primary IP or name;
+  devices are tried first.
+- `/probe/netbox`, `/probe/run` and `/modules/*` take `kind=vm` to filter
+  `virtualization.virtual_machines` instead of `dcim.devices`
+  (`/probe/netbox?kind=vm&cluster=prod`). Without it they work on devices.
+- `/rules/match?vm_id=<id>` instead of `device_id`.
+- `cli.py --netbox-filter 'kind=vm&cluster=prod'`.
+- Results and `/probe/run` entries carry `kind` (`device` | `vm`), since a
+  device and a VM can have the same id.
 
 ### Polling instead of `wait=true`
 
